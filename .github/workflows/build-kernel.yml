@@ -52,6 +52,140 @@ jobs:
       - name: 拉取内核源码
         run: |
           git clone --depth=1 -b "${{ inputs.branch }}" \
+            "https://github.com/${{ inputs.source_repo }}.git" kernel_src
+          cd kernel_src
+          if [ -f .gitmodules ]; then
+            git submodule update --init --depth 1
+          fi
+          git log -1 --format='%H %s'
+
+      - name: 应用 patches/*.patch
+        if: ${{ inputs.apply_patches }}
+        run: |
+          shopt -s nullglob
+          ps=(patches/*.patch)
+          if [ ${#ps[@]} -eq 0 ]; then
+            echo "patches/ 为空，跳过"
+            exit 0
+          fi
+          cd kernel_src
+          git config user.name "ci"
+          git config user.email "ci@local"
+          for p in "${ps[@]}"; do
+            echo ">> 应用 $p"
+            git am --3way "$GITHUB_WORKSPACE/$p"
+          done
+
+      - name: 修改 gki_defconfig（去调试、对齐 LOCALVERSION、保留 KMI）
+        run: bash scripts/patch-config.sh kernel_src
+
+      - name: 编译内核
+        run: |
+          set -o pipefail
+          cd kernel_src
+
+          export ARCH=arm64
+          export CC=clang-12
+          export LD=ld.lld-12
+          export AR=llvm-ar-12
+          export NM=llvm-nm-12
+          export OBJCOPY=llvm-objcopy-12
+          export OBJDUMP=llvm-objdump-12
+          export STRIP=llvm-strip-12
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+
+          make O=out gki_defconfig
+
+          # 显式关闭 KernelSU（ztc 分支 KernelSU Kconfig 的 KSU 默认 y）
+          ./scripts/config --file out/.config -d CONFIG_KSU
+
+          # 没有 build/abi 白名单脚本时必须关闭 TRIM_UNUSED_KSYMS，避免裁掉 vendor 依赖符号
+          ./scripts/config --file out/.config -d TRIM_UNUSED_KSYMS
+          ./scripts/config --file out/.config -d LOCALVERSION_AUTO
+          ./scripts/config --file out/.config --set-str LOCALVERSION "-android12-9"
+
+          make O=out olddefconfig
+
+          if ! make O=out -j"$(nproc)" Image 2>&1 | tee /tmp/build.log; then
+            echo "::error::编译失败，下面提取错误行"
+            grep -n -m 30 -E 'error:|Error [0-9]|fatal error' /tmp/build.log || true
+            tail -40 /tmp/build.log
+            exit 1
+          fi
+
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 '^Linux version ' || true
+
+      - name: 打包 AnyKernel3
+        run: bash scripts/package-ak3.sh kernel_src "${{ inputs.branch }}"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ inputs.branch }}
+          path: |
+            out/*.zip
+            out/*.sha256
+            kernel_src/out/arch/arm64/boot/Image
+            kernel_src/out/System.map
+            kernel_src/out/.config
+          if-no-files-found: error
+name: build-kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "内核源码仓库（owner/repo）"
+        type: string
+        required: true
+        default: "ShanFenTi/android_gki_kernel_5.10_common"
+      branch:
+        description: "内核分支名（需在源码仓库中存在；fork 当前为 android12-5.10-2025-09 = 5.10.240）"
+        type: string
+        required: true
+        default: "android12-5.10-2025-09"
+      apply_patches:
+        description: "应用 patches/*.patch（format-patch 补丁）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+
+      - name: 腾出磁盘（内核编译约需 25GB）
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装依赖（GKI 5.10 需要 clang-12/lld-12）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            zip unzip rsync python3 device-tree-compiler lz4 xz-utils zstd cpio kmod \
+            git curl binutils pahole \
+            clang-12 lld-12 llvm-12 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          echo "== clang =="
+          clang-12 --version | head -2
+          echo "== cross =="
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: 拉取内核源码
+        run: |
+          git clone --depth=1 -b "${{ inputs.branch }}" \
             "https://github.com/${{ inputs.source_repo }}.git" kernel
           cd kernel
           git log -1 --format='%H %s'
