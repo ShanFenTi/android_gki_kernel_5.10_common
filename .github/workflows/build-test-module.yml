@@ -1,0 +1,142 @@
+name: build-test-module
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "内核源码仓库（owner/repo）"
+        type: string
+        required: true
+        default: "ztc1997/android_gki_kernel_5.10_common"
+      branch:
+        description: "xaga 5.10.66 源码分支"
+        type: string
+        required: true
+        default: "xaga-s-oss"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+
+      - name: 腾出磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装依赖（clang-12 + 交叉工具链）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            zip unzip rsync python3 device-tree-compiler lz4 xz-utils zstd cpio kmod \
+            git curl binutils pahole \
+            clang-12 lld-12 llvm-12 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          clang-12 --version | head -2
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: 拉取 5.10.66 xaga 源码
+        run: |
+          git clone --depth=1 -b "${{ inputs.branch }}" \
+            "https://github.com/${{ inputs.source_repo }}.git" kernel_src
+          cd kernel_src
+          git log -1 --format='%H %s'
+
+      - name: 准备内核配置（设备 stock config）
+        run: |
+          base64 -d scripts/stock_config.txt.xz.b64 | xz -d > stock.config
+          mkdir -p out
+          cp stock.config out/.config
+          export ARCH=arm64
+          export CC=clang-12
+          export LD=ld.lld-12
+          export AR=llvm-ar-12
+          export NM=llvm-nm-12
+          export OBJCOPY=llvm-objcopy-12
+          export OBJDUMP=llvm-objdump-12
+          export STRIP=llvm-strip-12
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          make -C kernel_src O="$PWD/out" olddefconfig
+          grep -E '^CONFIG_(SMP|PREEMPT|MODULE_UNLOAD|MODVERSIONS|MODULES|LTO_CLANG_FULL|CFI_CLANG|SHADOW_CALL_STACK|LOCALVERSION)' out/.config || true
+
+      - name: 准备模块编译环境
+        run: |
+          export ARCH=arm64
+          export CC=clang-12
+          export LD=ld.lld-12
+          export AR=llvm-ar-12
+          export NM=llvm-nm-12
+          export OBJCOPY=llvm-objcopy-12
+          export OBJDUMP=llvm-objdump-12
+          export STRIP=llvm-strip-12
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          make -C kernel_src O="$PWD/out" -j"$(nproc)" modules_prepare
+
+      - name: 编译 hello.ko（只依赖 module_layout）
+        run: |
+          export ARCH=arm64
+          export CC=clang-12
+          export LD=ld.lld-12
+          export AR=llvm-ar-12
+          export NM=llvm-nm-12
+          export OBJCOPY=llvm-objcopy-12
+          export OBJDUMP=llvm-objdump-12
+          export STRIP=llvm-strip-12
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+
+          # stock 内核 module_layout 的 CRC（从 stock mtk_perf_ioctl.ko 的 __versions 提取）
+          printf '0x7c24b32d\tmodule_layout\tvmlinux\tEXPORT_SYMBOL\n' > out/Module.symvers
+
+          mkdir -p modtest
+          cat > modtest/hello.c <<'EOF'
+#include <linux/init.h>
+#include <linux/module.h>
+static int __init hello_init(void) { return 0; }
+static void __exit hello_exit(void) { }
+module_init(hello_init);
+module_exit(hello_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("uperf-lite module load precheck");
+EOF
+          cat > modtest/Makefile <<'EOF'
+obj-m := hello.o
+EOF
+
+          make -C kernel_src O="$PWD/out" M="$PWD/modtest" \
+            KBUILD_EXTRA_SYMBOLS="$PWD/out/Module.symvers" \
+            -j"$(nproc)" modules 2>&1 | tee /tmp/modbuild.log
+
+          ls -l modtest/hello.ko
+          echo '=== vermagic / modinfo ==='
+          strings modtest/hello.ko | grep -E '^vermagic=|^license=|^name=|^description=' || true
+          echo '=== __versions ==='
+          llvm-objdump-12 -s -j __versions modtest/hello.ko || true
+          echo '=== undefined symbols ==='
+          llvm-nm-12 -u modtest/hello.ko || true
+          echo '=== HELLO_B64_BEGIN ==='
+          base64 modtest/hello.ko
+          echo '=== HELLO_B64_END ==='
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: hello-module
+          path: |
+            modtest/hello.ko
+            out/.config
+            out/Module.symvers
+          if-no-files-found: error
