@@ -64,6 +64,7 @@ jobs:
           export OBJCOPY=llvm-objcopy-12
           export OBJDUMP=llvm-objdump-12
           export STRIP=llvm-strip-12
+          export LLVM=1
           export LLVM_IAS=1
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CLANG_TRIPLE=aarch64-linux-gnu-
@@ -80,6 +81,7 @@ jobs:
           export OBJCOPY=llvm-objcopy-12
           export OBJDUMP=llvm-objdump-12
           export STRIP=llvm-strip-12
+          export LLVM=1
           export LLVM_IAS=1
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CLANG_TRIPLE=aarch64-linux-gnu-
@@ -95,6 +97,7 @@ jobs:
           export OBJCOPY=llvm-objcopy-12
           export OBJDUMP=llvm-objdump-12
           export STRIP=llvm-strip-12
+          export LLVM=1
           export LLVM_IAS=1
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CLANG_TRIPLE=aarch64-linux-gnu-
