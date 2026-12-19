@@ -76,7 +76,7 @@ jobs:
           bash kernel_src/scripts/config --file out/.config -d CONFIG_TRIM_UNUSED_KSYMS
           export ARCH=arm64
           export CC=clang-12
-          export LD=ld.lld-12
+          export LD=ld.lld
           export AR=llvm-ar-12
           export NM=llvm-nm-12
           export OBJCOPY=llvm-objcopy-12
@@ -93,7 +93,7 @@ jobs:
         run: |
           export ARCH=arm64
           export CC=clang-12
-          export LD=ld.lld-12
+          export LD=ld.lld
           export AR=llvm-ar-12
           export NM=llvm-nm-12
           export OBJCOPY=llvm-objcopy-12
@@ -109,7 +109,7 @@ jobs:
         run: |
           export ARCH=arm64
           export CC=clang-12
-          export LD=ld.lld-12
+          export LD=ld.lld
           export AR=llvm-ar-12
           export NM=llvm-nm-12
           export OBJCOPY=llvm-objcopy-12
