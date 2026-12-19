@@ -118,7 +118,6 @@ jobs:
           EOF
 
           make -C kernel_src O="$PWD/out" M="$PWD/modtest" \
-            KBUILD_EXTRA_SYMBOLS="$PWD/out/Module.symvers" \
             -j"$(nproc)" modules 2>&1 | tee /tmp/modbuild.log
 
           ls -l modtest/hello.ko
