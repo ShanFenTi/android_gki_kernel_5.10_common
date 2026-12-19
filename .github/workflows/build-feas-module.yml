@@ -122,9 +122,24 @@ jobs:
 
           printf '0x7c24b32d\tmodule_layout\tvmlinux\tEXPORT_SYMBOL\t\n' > out/Module.symvers
 
+          echo '=== config CFI/LTO ==='
+          grep -E '^CONFIG_(LTO|LTO_CLANG|LTO_CLANG_FULL|CFI_CLANG|SHADOW_CALL_STACK)=' out/.config || true
+          echo '=== auto.conf CFI/LTO ==='
+          grep -E '^CONFIG_(LTO|LTO_CLANG|LTO_CLANG_FULL|CFI_CLANG|SHADOW_CALL_STACK)=' out/include/config/auto.conf || true
+          echo '=== module.lds ==='
+          ls -l out/scripts/module.lds kernel_src/scripts/module.lds 2>&1 || true
+          grep -n 'cfi_jt_start\|LTO_CLANG' out/scripts/module.lds 2>/dev/null || true
+
           export KBUILD_MODPOST_WARN=1
           make -C kernel_src O="$PWD/out" M="$PWD/feas_mod" \
-            -j"$(nproc)" modules 2>&1 | tee /tmp/modbuild.log
+            -j"$(nproc)" V=1 modules > /tmp/modbuild.log 2>&1 || true
+          echo '=== build tail ==='
+          tail -40 /tmp/modbuild.log
+          echo '=== clang line ==='
+          grep -n 'feas.c' /tmp/modbuild.log | head -2 || true
+          echo '=== ld line ==='
+          grep -n 'feas\.ko' /tmp/modbuild.log | head -3 || true
+          [ -f feas_mod/feas.ko ] || exit 1
 
           ls -l feas_mod/feas.ko
           echo '=== vermagic / modinfo ==='
