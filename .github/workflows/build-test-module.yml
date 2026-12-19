@@ -100,7 +100,7 @@ jobs:
           export CLANG_TRIPLE=aarch64-linux-gnu-
 
           # stock 内核 module_layout 的 CRC（从 stock mtk_perf_ioctl.ko 的 __versions 提取）
-          printf '0x7c24b32d\tmodule_layout\tvmlinux\tEXPORT_SYMBOL\n' > out/Module.symvers
+          printf '0x7c24b32d\tmodule_layout\tvmlinux\tEXPORT_SYMBOL\t\n' > out/Module.symvers
 
           mkdir -p modtest
           cat > modtest/hello.c <<'EOF'
