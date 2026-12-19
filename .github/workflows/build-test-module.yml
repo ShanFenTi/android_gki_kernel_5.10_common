@@ -103,18 +103,18 @@ jobs:
 
           mkdir -p modtest
           cat > modtest/hello.c <<'EOF'
-#include <linux/init.h>
-#include <linux/module.h>
-static int __init hello_init(void) { return 0; }
-static void __exit hello_exit(void) { }
-module_init(hello_init);
-module_exit(hello_exit);
-MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("uperf-lite module load precheck");
-EOF
+          #include <linux/init.h>
+          #include <linux/module.h>
+          static int __init hello_init(void) { return 0; }
+          static void __exit hello_exit(void) { }
+          module_init(hello_init);
+          module_exit(hello_exit);
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("uperf-lite module load precheck");
+          EOF
           cat > modtest/Makefile <<'EOF'
-obj-m := hello.o
-EOF
+          obj-m := hello.o
+          EOF
 
           make -C kernel_src O="$PWD/out" M="$PWD/modtest" \
             KBUILD_EXTRA_SYMBOLS="$PWD/out/Module.symvers" \
