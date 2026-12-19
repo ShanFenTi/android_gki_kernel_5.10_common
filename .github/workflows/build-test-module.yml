@@ -55,6 +55,7 @@ jobs:
           base64 -d scripts/stock_config.txt.xz.b64 | xz -d > stock.config
           mkdir -p out
           cp stock.config out/.config
+          bash kernel_src/scripts/config --file out/.config -d CONFIG_TRIM_UNUSED_KSYMS
           export ARCH=arm64
           export CC=clang-12
           export LD=ld.lld-12
