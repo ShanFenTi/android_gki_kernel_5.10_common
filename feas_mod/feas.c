@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// uperf-lite FEAS-like kernel module (v0.3.1)
+// uperf-lite FEAS-like kernel module (v0.3.2)
 // Hooks MTK fpsgo queue-end notifications, tracks per-pid frame intervals
 // with multi-pid slots and adaptive/fixed target fps, applies OPP-table
 // based CPU frequency floors via freq_qos on the two big clusters (p4/p7).
@@ -76,6 +76,7 @@ static unsigned long stat_last_connect_api;
 
 struct feas_slot {
 	int pid;
+	int tgid;
 	bool used;
 	u64 last_event_ns;
 	u64 last_frame_ns;
@@ -546,12 +547,30 @@ static void feas_qudeq_hook(int qudeq, unsigned int startend, int pid,
 		WRITE_ONCE(stat_render_tgid, cur_tgid);
 		now = ktime_get_ns();
 		s = feas_get_slot_locked(pid, now);
-		if (s)
+		if (s) {
+			s->tgid = (int)cur_tgid;
 			feas_process_frame_locked(s, now);
+		}
 	} else {
 		WRITE_ONCE(stat_q1s1, stat_q1s1 + 1);
 	}
 	spin_unlock_irqrestore(&feas_lock, flags);
+}
+
+static bool feas_connect_pid_locked(int pid, unsigned long cur_tgid)
+{
+	int i;
+
+	if (READ_ONCE(force_pid) > 0 && pid != READ_ONCE(force_pid))
+		return false;
+	for (i = 0; i < FEAS_MAX_SLOTS; i++) {
+		if (!slots[i].used)
+			continue;
+		if (slots[i].pid == pid || slots[i].tgid == pid ||
+		    (cur_tgid && slots[i].tgid == (int)cur_tgid))
+			return true;
+	}
+	return false;
 }
 
 static void feas_connect_hook(int pid, int connectedAPI,
@@ -560,6 +579,7 @@ static void feas_connect_hook(int pid, int connectedAPI,
 	unsigned long flags;
 	unsigned int ms = READ_ONCE(connect_boost_ms);
 	u32 lvl = READ_ONCE(connect_boost_level);
+	unsigned long cur_tgid = (unsigned long)current->tgid;
 	u64 now;
 
 	if (orig_connect_fp)
@@ -570,10 +590,19 @@ static void feas_connect_hook(int pid, int connectedAPI,
 	WRITE_ONCE(stat_last_connect_api, (unsigned long)connectedAPI);
 	if (!ms || !lvl)
 		return;
-	if (lvl > 5)
-		lvl = 5;
 	now = ktime_get_ns();
 	spin_lock_irqsave(&feas_lock, flags);
+	/* fpsgo connect notifications are global (SystemUI/other apps fire
+	 * them constantly while a game runs). Only honour connect events
+	 * from a process that belongs to an active tracked frame slot.
+	 */
+	if (!READ_ONCE(feas_enabled) ||
+	    !feas_connect_pid_locked(pid, cur_tgid)) {
+		spin_unlock_irqrestore(&feas_lock, flags);
+		return;
+	}
+	if (lvl > 5)
+		lvl = 5;
 	connect_level = lvl;
 	connect_until_ns = now + (u64)ms * 1000000ULL;
 	WRITE_ONCE(stat_connect_boosts, stat_connect_boosts + 1);
@@ -740,4 +769,4 @@ module_exit(feas_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("uperf-lite");
-MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3.1)");
+MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3.2)");
