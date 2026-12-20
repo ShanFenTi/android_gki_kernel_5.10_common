@@ -8,6 +8,7 @@
 #include <linux/init.h>
 #include <linux/ktime.h>
 #include <linux/spinlock.h>
+#include <linux/sched.h>
 #include <linux/workqueue.h>
 #include <linux/pm_qos.h>
 #include <linux/cpufreq.h>
@@ -41,6 +42,11 @@ static int max_boost = 5;
 static int hold_ms = 500;
 static int force_pid;
 static int debug;
+/* Game-specialization params (v0.3) */
+static int phase_aware = 1;	/* filter GPU/display-bound late frames */
+static int cpu_bound_pct = 50;	/* render >= pct of interval = CPU-bound */
+static int connect_boost_ms = 1000;	/* fpsgo connect launch boost window */
+static int connect_boost_level = 2;	/* 0 disables connect boost */
 
 static unsigned long stat_frames;
 static unsigned long stat_janks;
@@ -57,6 +63,16 @@ static unsigned long stat_applied_p7;
 static unsigned long stat_active_pid;
 static unsigned long stat_effective_fps;
 static unsigned long stat_slot_count;
+static unsigned long stat_render_us;
+static unsigned long stat_wait_us;
+static unsigned long stat_cpu_janks;
+static unsigned long stat_gpu_janks;
+static unsigned long stat_phase_frames;
+static unsigned long stat_render_tid;
+static unsigned long stat_render_tgid;
+static unsigned long stat_connect_boosts;
+static unsigned long stat_last_connect_pid;
+static unsigned long stat_last_connect_api;
 
 struct feas_slot {
 	int pid;
@@ -74,6 +90,7 @@ struct feas_slot {
 	u8 ring_idx;
 	u8 ring_count;
 	u32 eff_fps;
+	u64 last_deq_ns;
 };
 
 static struct feas_slot slots[FEAS_MAX_SLOTS];
@@ -82,6 +99,8 @@ static DEFINE_SPINLOCK(feas_lock);
 static DEFINE_MUTEX(feas_apply_lock);
 static struct delayed_work feas_dwork;
 static int global_level;
+static u64 connect_until_ns;
+static u32 connect_level;
 
 static struct cpufreq_policy *policy_p4;
 static struct cpufreq_policy *policy_p7;
@@ -231,6 +250,8 @@ static unsigned int feas_auto_fps(const struct feas_slot *s)
 static void feas_recompute_global_locked(void)
 {
 	int i, max = 0;
+	int effective;
+	u64 now = ktime_get_ns();
 
 	for (i = 0; i < FEAS_MAX_SLOTS; i++) {
 		if (slots[i].used && (int)slots[i].level > max)
@@ -239,23 +260,36 @@ static void feas_recompute_global_locked(void)
 	if (max > READ_ONCE(max_boost))
 		max = READ_ONCE(max_boost);
 	global_level = max;
-	WRITE_ONCE(stat_boost_level, max);
+	effective = max;
+	if (READ_ONCE(feas_enabled) && now < connect_until_ns &&
+	    (int)connect_level > effective)
+		effective = connect_level;
+	if (effective > READ_ONCE(max_boost))
+		effective = READ_ONCE(max_boost);
+	if (effective < 0)
+		effective = 0;
+	WRITE_ONCE(stat_boost_level, (unsigned long)effective);
 }
 
 static void feas_process_frame_locked(struct feas_slot *s, u64 now)
 {
 	unsigned long target_us, jank_thr, normal_thr;
 	u64 delta_ns, interval_us;
+	u64 prev_frame_ns = s->last_frame_ns;
+	u64 last_deq_ns = s->last_deq_ns;
+	unsigned long render_us = 0, wait_us = 0;
+	bool phase_valid = false;
+	bool gpu_bound = false;
 	unsigned int fps;
 	int32_t extra = 0;
 	bool level_changed = false;
 
-	delta_ns = now - s->last_frame_ns;
+	delta_ns = prev_frame_ns ? now - prev_frame_ns : 0;
 	s->last_frame_ns = now;
 	s->last_event_ns = now;
 	WRITE_ONCE(stat_active_pid, s->pid);
 
-	if (!s->last_frame_ns || delta_ns < 1000000ULL ||
+	if (!prev_frame_ns || delta_ns < 1000000ULL ||
 	    delta_ns > 500000000ULL)
 		return;
 
@@ -263,6 +297,15 @@ static void feas_process_frame_locked(struct feas_slot *s, u64 now)
 	WRITE_ONCE(stat_interval_us, (unsigned long)interval_us);
 	WRITE_ONCE(stat_frames, stat_frames + 1);
 	s->frames++;
+
+	if (last_deq_ns > prev_frame_ns && last_deq_ns <= now) {
+		phase_valid = true;
+		render_us = (unsigned long)((now - last_deq_ns) / 1000ULL);
+		wait_us = (unsigned long)((last_deq_ns - prev_frame_ns) / 1000ULL);
+		WRITE_ONCE(stat_render_us, render_us);
+		WRITE_ONCE(stat_wait_us, wait_us);
+		WRITE_ONCE(stat_phase_frames, stat_phase_frames + 1);
+	}
 
 	if (!s->avg_interval_us)
 		s->avg_interval_us = interval_us;
@@ -291,21 +334,48 @@ static void feas_process_frame_locked(struct feas_slot *s, u64 now)
 	jank_thr = target_us * (unsigned long)READ_ONCE(jank_ratio_pct) / 100;
 	normal_thr = target_us * (unsigned long)READ_ONCE(normal_ratio_pct) / 100;
 
+	if (READ_ONCE(phase_aware) && phase_valid && interval_us > 0) {
+		unsigned int pct = READ_ONCE(cpu_bound_pct);
+		if (pct > 100)
+			pct = 100;
+		gpu_bound = render_us * 100ULL < interval_us * (u64)pct;
+	}
+
 	if (interval_us > jank_thr) {
-		/* severe stalls jump faster (rescue) */
-		if (interval_us > target_us * 2)
-			extra = 2;
-		else if (interval_us > target_us * 150 / 100)
-			extra = 1;
-		s->jank_streak += 1 + extra;
-		s->normal_streak = 0;
 		WRITE_ONCE(stat_janks, stat_janks + 1);
 		s->janks++;
-		if (s->jank_streak >= (u32)READ_ONCE(jank_keep) &&
-		    s->level < (u32)READ_ONCE(max_boost)) {
-			s->level++;
+		if (gpu_bound) {
+			/* GPU/display queue bound: CPU floors will not help.
+			 * Decay any existing CPU boost instead of escalating.
+			 */
+			WRITE_ONCE(stat_gpu_janks, stat_gpu_janks + 1);
 			s->jank_streak = 0;
-			level_changed = true;
+			if (s->level > 0) {
+				s->normal_streak++;
+				if (s->normal_streak >=
+						(u32)READ_ONCE(normal_keep)) {
+					s->level--;
+					s->normal_streak = 0;
+					level_changed = true;
+				}
+			} else {
+				s->normal_streak = 0;
+			}
+		} else {
+			WRITE_ONCE(stat_cpu_janks, stat_cpu_janks + 1);
+			/* severe stalls jump faster (rescue) */
+			if (interval_us > target_us * 2)
+				extra = 2;
+			else if (interval_us > target_us * 150 / 100)
+				extra = 1;
+			s->jank_streak += 1 + extra;
+			s->normal_streak = 0;
+			if (s->jank_streak >= (u32)READ_ONCE(jank_keep) &&
+			    s->level < (u32)READ_ONCE(max_boost)) {
+				s->level++;
+				s->jank_streak = 0;
+				level_changed = true;
+			}
 		}
 	} else if (interval_us <= normal_thr) {
 		s->normal_streak++;
@@ -368,13 +438,19 @@ static void feas_work_fn(struct work_struct *work)
 	u64 hold_ns = (u64)READ_ONCE(hold_ms) * 1000000ULL;
 	int i;
 	bool stale_changed = false;
+	int level;
+	u32 cl;
+	u64 until;
 
 	spin_lock_irqsave(&feas_lock, flags);
 	for (i = 0; i < FEAS_MAX_SLOTS; i++) {
+		u64 last_activity;
 		if (!slots[i].used)
 			continue;
-		if (!slots[i].last_event_ns ||
-		    now - slots[i].last_event_ns >= hold_ns) {
+		last_activity = slots[i].last_event_ns;
+		if (slots[i].last_deq_ns > last_activity)
+			last_activity = slots[i].last_deq_ns;
+		if (!last_activity || now - last_activity >= hold_ns) {
 			if (slots[i].level > 0 || slots[i].jank_streak ||
 			    slots[i].normal_streak) {
 				slots[i].level = 0;
@@ -387,13 +463,37 @@ static void feas_work_fn(struct work_struct *work)
 	}
 	if (stale_changed)
 		feas_recompute_global_locked();
+	level = global_level;
+	cl = connect_level;
+	until = connect_until_ns;
 	spin_unlock_irqrestore(&feas_lock, flags);
 
-	feas_apply_level(global_level);
+	if (!READ_ONCE(feas_enabled)) {
+		level = 0;
+	} else if (now < until && (int)cl > level) {
+		level = cl;
+	}
+	if (level > READ_ONCE(max_boost))
+		level = READ_ONCE(max_boost);
+	if (level < 0)
+		level = 0;
+	WRITE_ONCE(stat_boost_level, (unsigned long)level);
+	feas_apply_level(level);
 
-	/* if boosting, keep a watchdog to release after idle hold_ms */
-	if (global_level > 0)
-		schedule_delayed_work(&feas_dwork, msecs_to_jiffies(hold_ms));
+	/* if boosting, keep a watchdog to release after idle hold_ms; also
+	 * wake at connect-boost expiry when it is shorter.
+	 */
+	if (level > 0) {
+		unsigned long delay_ms = READ_ONCE(hold_ms);
+		if (now < until) {
+			u64 rem_ms = (until - now + 999999ULL) / 1000000ULL;
+			if (rem_ms < (u64)delay_ms)
+				delay_ms = (unsigned long)rem_ms;
+		}
+		if (delay_ms < 1)
+			delay_ms = 1;
+		schedule_delayed_work(&feas_dwork, msecs_to_jiffies(delay_ms));
+	}
 }
 
 static void feas_qudeq_hook(int qudeq, unsigned int startend, int pid,
@@ -402,6 +502,8 @@ static void feas_qudeq_hook(int qudeq, unsigned int startend, int pid,
 	unsigned long flags;
 	u64 now;
 	struct feas_slot *s;
+	unsigned long cur_tid = (unsigned long)current->pid;
+	unsigned long cur_tgid = (unsigned long)current->tgid;
 
 	if (orig_qudeq_fp)
 		orig_qudeq_fp(qudeq, startend, pid, identifier);
@@ -409,10 +511,20 @@ static void feas_qudeq_hook(int qudeq, unsigned int startend, int pid,
 	spin_lock_irqsave(&feas_lock, flags);
 	if (qudeq == 0 && startend == 0) {
 		WRITE_ONCE(stat_q0s0, stat_q0s0 + 1);
+		now = ktime_get_ns();
+		s = feas_get_slot_locked(pid, now);
+		if (s)
+			s->last_deq_ns = now;
 	} else if (qudeq == 0 && startend == 1) {
 		WRITE_ONCE(stat_q0s1, stat_q0s1 + 1);
+		now = ktime_get_ns();
+		s = feas_get_slot_locked(pid, now);
+		if (s)
+			s->last_deq_ns = now;
 	} else if (qudeq == 1 && startend == 0) {
 		WRITE_ONCE(stat_q1s0, stat_q1s0 + 1);
+		WRITE_ONCE(stat_render_tid, cur_tid);
+		WRITE_ONCE(stat_render_tgid, cur_tgid);
 		now = ktime_get_ns();
 		s = feas_get_slot_locked(pid, now);
 		if (s)
@@ -426,9 +538,28 @@ static void feas_qudeq_hook(int qudeq, unsigned int startend, int pid,
 static void feas_connect_hook(int pid, int connectedAPI,
 		unsigned long long identifier)
 {
+	unsigned long flags;
+	unsigned int ms = READ_ONCE(connect_boost_ms);
+	u32 lvl = READ_ONCE(connect_boost_level);
+	u64 now;
+
 	if (orig_connect_fp)
 		orig_connect_fp(pid, connectedAPI, identifier);
 	WRITE_ONCE(stat_connect_events, stat_connect_events + 1);
+	WRITE_ONCE(stat_last_connect_pid,
+		   (unsigned long)(pid > 0 ? pid : 0));
+	WRITE_ONCE(stat_last_connect_api, (unsigned long)connectedAPI);
+	if (!ms || !lvl)
+		return;
+	if (lvl > 5)
+		lvl = 5;
+	now = ktime_get_ns();
+	spin_lock_irqsave(&feas_lock, flags);
+	connect_level = lvl;
+	connect_until_ns = now + (u64)ms * 1000000ULL;
+	WRITE_ONCE(stat_connect_boosts, stat_connect_boosts + 1);
+	spin_unlock_irqrestore(&feas_lock, flags);
+	schedule_delayed_work(&feas_dwork, 0);
 }
 
 static int feas_enabled_set(const char *val, const struct kernel_param *kp)
@@ -445,8 +576,11 @@ static int feas_enabled_set(const char *val, const struct kernel_param *kp)
 				slots[i].level = 0;
 				slots[i].jank_streak = 0;
 				slots[i].normal_streak = 0;
+				slots[i].last_deq_ns = 0;
 			}
 			global_level = 0;
+			connect_until_ns = 0;
+			connect_level = 0;
 			WRITE_ONCE(stat_boost_level, 0);
 		}
 		spin_unlock_irqrestore(&feas_lock, flags);
@@ -470,6 +604,10 @@ module_param(max_boost, int, 0644);
 module_param(hold_ms, int, 0644);
 module_param(force_pid, int, 0644);
 module_param(debug, int, 0644);
+module_param(phase_aware, int, 0644);
+module_param(cpu_bound_pct, int, 0644);
+module_param(connect_boost_ms, int, 0644);
+module_param(connect_boost_level, int, 0644);
 
 module_param_named(frames, stat_frames, ulong, 0444);
 module_param_named(janks, stat_janks, ulong, 0444);
@@ -486,6 +624,16 @@ module_param_named(applied_p7, stat_applied_p7, ulong, 0444);
 module_param_named(active_pid, stat_active_pid, ulong, 0444);
 module_param_named(effective_fps, stat_effective_fps, ulong, 0444);
 module_param_named(slot_count, stat_slot_count, ulong, 0444);
+module_param_named(render_us, stat_render_us, ulong, 0444);
+module_param_named(wait_us, stat_wait_us, ulong, 0444);
+module_param_named(cpu_janks, stat_cpu_janks, ulong, 0444);
+module_param_named(gpu_janks, stat_gpu_janks, ulong, 0444);
+module_param_named(phase_frames, stat_phase_frames, ulong, 0444);
+module_param_named(render_tid, stat_render_tid, ulong, 0444);
+module_param_named(render_tgid, stat_render_tgid, ulong, 0444);
+module_param_named(connect_boosts, stat_connect_boosts, ulong, 0444);
+module_param_named(last_connect_pid, stat_last_connect_pid, ulong, 0444);
+module_param_named(last_connect_api, stat_last_connect_api, ulong, 0444);
 
 static int __init feas_init(void)
 {
@@ -530,11 +678,12 @@ static int __init feas_init(void)
 	WRITE_ONCE(fpsgo_notify_qudeq_fp, feas_qudeq_hook);
 	WRITE_ONCE(fpsgo_notify_connect_fp, feas_connect_hook);
 
-	pr_info(FEAS_NAME ": loaded (enabled=%d target_fps=%d p4=%d p7=%d floors p4=%u/%u/%u/%u/%u p7=%u/%u/%u/%u/%u)\n",
-		feas_enabled, target_fps, req_p4_active, req_p7_active,
-		floors_p4[1], floors_p4[2], floors_p4[3], floors_p4[4],
-		floors_p4[5], floors_p7[1], floors_p7[2], floors_p7[3],
-		floors_p7[4], floors_p7[5]);
+	pr_info(FEAS_NAME ": loaded (enabled=%d target_fps=%d phase_aware=%d cpu_bound_pct=%d connect=%dms/%d p4=%d p7=%d floors p4=%u/%u/%u/%u/%u p7=%u/%u/%u/%u/%u)\n",
+		feas_enabled, target_fps, phase_aware, cpu_bound_pct,
+		connect_boost_ms, connect_boost_level, req_p4_active,
+		req_p7_active, floors_p4[1], floors_p4[2], floors_p4[3],
+		floors_p4[4], floors_p4[5], floors_p7[1], floors_p7[2],
+		floors_p7[3], floors_p7[4], floors_p7[5]);
 	return 0;
 }
 
@@ -572,4 +721,4 @@ module_exit(feas_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("uperf-lite");
-MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.2)");
+MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3)");
