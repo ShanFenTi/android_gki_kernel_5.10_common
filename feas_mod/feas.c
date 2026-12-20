@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// uperf-lite FEAS-like kernel module (v0.3.2)
+// uperf-lite FEAS-like kernel module (v0.3.3)
 // Hooks MTK fpsgo queue-end notifications, tracks per-pid frame intervals
 // with multi-pid slots and adaptive/fixed target fps, applies OPP-table
 // based CPU frequency floors via freq_qos on the two big clusters (p4/p7).
@@ -47,6 +47,7 @@ static int phase_aware = 1;	/* filter GPU/display-bound late frames */
 static int cpu_bound_pct = 50;	/* render >= pct of interval = CPU-bound */
 static int connect_boost_ms = 1000;	/* fpsgo connect launch boost window */
 static int connect_boost_level = 2;	/* 0 disables connect boost */
+static int game_pid;		/* foreground game tgid, written by uperf-lite */
 
 static unsigned long stat_frames;
 static unsigned long stat_janks;
@@ -559,15 +560,16 @@ static void feas_qudeq_hook(int qudeq, unsigned int startend, int pid,
 
 static bool feas_connect_pid_locked(int pid, unsigned long cur_tgid)
 {
+	int gp = READ_ONCE(game_pid);
 	int i;
 
-	if (READ_ONCE(force_pid) > 0 && pid != READ_ONCE(force_pid))
+	if (gp <= 0)
 		return false;
+	if (pid == gp || (int)cur_tgid == gp)
+		return true;
 	for (i = 0; i < FEAS_MAX_SLOTS; i++) {
-		if (!slots[i].used)
-			continue;
-		if (slots[i].pid == pid || slots[i].tgid == pid ||
-		    (cur_tgid && slots[i].tgid == (int)cur_tgid))
+		if (slots[i].used && slots[i].tgid == gp &&
+		    (slots[i].pid == pid || slots[i].pid == (int)cur_tgid))
 			return true;
 	}
 	return false;
@@ -594,7 +596,7 @@ static void feas_connect_hook(int pid, int connectedAPI,
 	spin_lock_irqsave(&feas_lock, flags);
 	/* fpsgo connect notifications are global (SystemUI/other apps fire
 	 * them constantly while a game runs). Only honour connect events
-	 * from a process that belongs to an active tracked frame slot.
+	 * from the foreground game tgid supplied by uperf-lite.
 	 */
 	if (!READ_ONCE(feas_enabled) ||
 	    !feas_connect_pid_locked(pid, cur_tgid)) {
@@ -656,6 +658,7 @@ module_param(phase_aware, int, 0644);
 module_param(cpu_bound_pct, int, 0644);
 module_param(connect_boost_ms, int, 0644);
 module_param(connect_boost_level, int, 0644);
+module_param(game_pid, int, 0644);
 
 module_param_named(frames, stat_frames, ulong, 0444);
 module_param_named(janks, stat_janks, ulong, 0444);
@@ -769,4 +772,4 @@ module_exit(feas_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("uperf-lite");
-MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3.2)");
+MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3.3)");
