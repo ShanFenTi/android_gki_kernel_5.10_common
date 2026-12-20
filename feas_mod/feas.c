@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// uperf-lite FEAS-like kernel module (v0.2)
+// uperf-lite FEAS-like kernel module (v0.3.1)
 // Hooks MTK fpsgo queue-end notifications, tracks per-pid frame intervals
 // with multi-pid slots and adaptive/fixed target fps, applies OPP-table
 // based CPU frequency floors via freq_qos on the two big clusters (p4/p7).
@@ -387,8 +387,27 @@ static void feas_process_frame_locked(struct feas_slot *s, u64 now)
 			level_changed = true;
 		}
 	} else {
-		s->jank_streak = 0;
-		s->normal_streak = 0;
+		if (gpu_bound) {
+			/* Mid-zone frame while CPU render is light: keep
+			 * counting toward decay so GPU/display pacing jitter
+			 * cannot pin a stale CPU-boost level.
+			 */
+			s->jank_streak = 0;
+			if (s->level > 0) {
+				s->normal_streak++;
+				if (s->normal_streak >=
+						(u32)READ_ONCE(normal_keep)) {
+					s->level--;
+					s->normal_streak = 0;
+					level_changed = true;
+				}
+			} else {
+				s->normal_streak = 0;
+			}
+		} else {
+			s->jank_streak = 0;
+			s->normal_streak = 0;
+		}
 	}
 
 	if (level_changed) {
@@ -721,4 +740,4 @@ module_exit(feas_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("uperf-lite");
-MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3)");
+MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3.1)");
