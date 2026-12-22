@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// uperf-lite FEAS-like kernel module (v0.3.3)
+// uperf-lite FEAS-like kernel module (v0.3.4)
 // Hooks MTK fpsgo queue-end notifications, tracks per-pid frame intervals
 // with multi-pid slots and adaptive/fixed target fps, applies OPP-table
 // based CPU frequency floors via freq_qos on the two big clusters (p4/p7).
@@ -39,6 +39,8 @@ static int normal_ratio_pct = 105;
 static int jank_keep = 3;
 static int normal_keep = 30;
 static int max_boost = 5;
+/* -1 = autonomous (legacy); 0..5 = uperf FrameController executor level */
+static int force_boost = -1;
 static int hold_ms = 500;
 static int force_pid;
 static int debug;
@@ -255,6 +257,15 @@ static void feas_recompute_global_locked(void)
 	int effective;
 	u64 now = ktime_get_ns();
 
+	if (READ_ONCE(force_boost) >= 0) {
+		effective = READ_ONCE(force_boost);
+		if (effective > READ_ONCE(max_boost))
+			effective = READ_ONCE(max_boost);
+		if (effective < 0)
+			effective = 0;
+		WRITE_ONCE(stat_boost_level, (unsigned long)effective);
+		return;
+	}
 	for (i = 0; i < FEAS_MAX_SLOTS; i++) {
 		if (slots[i].used && (int)slots[i].level > max)
 			max = slots[i].level;
@@ -329,6 +340,12 @@ static void feas_process_frame_locked(struct feas_slot *s, u64 now)
 		return;
 	s->eff_fps = fps;
 	WRITE_ONCE(stat_effective_fps, fps);
+	/* Executor mode: the daemon's FrameController is the only decision maker.
+	 * Keep frame/interval telemetry above, but do not run the internal
+	 * jank/connect boost state machine against the forced level.
+	 */
+	if (READ_ONCE(force_boost) >= 0)
+		return;
 
 	target_us = 1000000 / fps;
 	if (!target_us)
@@ -491,6 +508,8 @@ static void feas_work_fn(struct work_struct *work)
 
 	if (!READ_ONCE(feas_enabled)) {
 		level = 0;
+	} else if (READ_ONCE(force_boost) >= 0) {
+		level = READ_ONCE(force_boost);
 	} else if (now < until && (int)cl > level) {
 		level = cl;
 	}
@@ -592,6 +611,8 @@ static void feas_connect_hook(int pid, int connectedAPI,
 	WRITE_ONCE(stat_last_connect_api, (unsigned long)connectedAPI);
 	if (!ms || !lvl)
 		return;
+	if (READ_ONCE(force_boost) >= 0)
+		return;
 	now = ktime_get_ns();
 	spin_lock_irqsave(&feas_lock, flags);
 	/* fpsgo connect notifications are global (SystemUI/other apps fire
@@ -644,7 +665,29 @@ static const struct kernel_param_ops feas_enabled_ops = {
 	.get = param_get_int,
 };
 
+static int feas_force_boost_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_int(val, kp);
+	int v;
+
+	if (ret)
+		return ret;
+	v = READ_ONCE(force_boost);
+	if (v < -1)
+		WRITE_ONCE(force_boost, -1);
+	else if (v > 5)
+		WRITE_ONCE(force_boost, 5);
+	schedule_delayed_work(&feas_dwork, 0);
+	return 0;
+}
+
+static const struct kernel_param_ops feas_force_boost_ops = {
+	.set = feas_force_boost_set,
+	.get = param_get_int,
+};
+
 module_param_cb(enabled, &feas_enabled_ops, &feas_enabled, 0644);
+module_param_cb(force_boost, &feas_force_boost_ops, &force_boost, 0644);
 module_param(target_fps, int, 0644);
 module_param(jank_ratio_pct, int, 0644);
 module_param(normal_ratio_pct, int, 0644);
@@ -772,4 +815,4 @@ module_exit(feas_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("uperf-lite");
-MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3.3)");
+MODULE_DESCRIPTION("FEAS-like frame-aware CPU boost for xaga (v0.3.4)");
